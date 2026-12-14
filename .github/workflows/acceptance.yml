@@ -1,0 +1,153 @@
+name: Action Acceptance Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline-acceptance:
+    name: Clean Chain + Planted Unpapered & Revoked Faults
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate ephemeral Ed25519 + ML-DSA-65 keypair and demo pipeline artifacts
+        id: setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="v1.0.0"
+          curl -fsSL "https://github.com/cgilbert61/G1-Pedigree/releases/download/${VER}/pedigree_${VER}_linux_amd64" -o /tmp/pedigree
+          chmod +x /tmp/pedigree
+          /tmp/pedigree keygen --out /tmp/test-keys.json --pub /tmp/test-pub.json
+
+          mkdir -p demo-pipe
+          printf 'Q4 financial policy v1' > demo-pipe/doc.txt
+          printf '["chunk-1: Q4 financial policy"]' > demo-pipe/chunks.json
+          printf '[0.12, -0.45, 0.88]' > demo-pipe/embeddings.json
+
+          DOC_SHA="$(sha256sum demo-pipe/doc.txt | awk '{print $1}')"
+          CHUNK_SHA="$(sha256sum demo-pipe/chunks.json | awk '{print $1}')"
+          EMB_SHA="$(sha256sum demo-pipe/embeddings.json | awk '{print $1}')"
+
+          cat > demo-pipe/docket-doc.json <<EOF
+          {
+            "docket_id": "docket-q4-001",
+            "content_sha256": "${DOC_SHA}",
+            "classification": "CONFIDENTIAL",
+            "handling_terms": ["no-external-training", "retention-90d"],
+            "issued_at": "2026-12-13T00:00:00Z",
+            "expires_at": "2027-01-13T00:00:00Z"
+          }
+          EOF
+
+          cat > demo-pipe/manifest-stage1.json <<EOF
+          {
+            "transformation": {"tool": "doc-chunker", "version": "1.0.0"},
+            "inputs": [{"locator": "doc.txt", "sha256": "${DOC_SHA}", "record_ref": "docket-doc.json"}],
+            "outputs": [{"locator": "chunks.json", "sha256": "${CHUNK_SHA}", "artifact_class": "chunk"}]
+          }
+          EOF
+
+          cat > demo-pipe/manifest-unpapered.json <<EOF
+          {
+            "transformation": {"tool": "doc-chunker", "version": "1.0.0"},
+            "inputs": [{"locator": "doc.txt", "sha256": "${DOC_SHA}"}],
+            "outputs": [{"locator": "chunks.json", "sha256": "${CHUNK_SHA}", "artifact_class": "chunk"}]
+          }
+          EOF
+
+          cat > demo-pipe/revocations.json <<EOF
+          {
+            "revoked": [{"ref": "docket-q4-001", "sha256": "${DOC_SHA}", "reason": "GDPR erasure #441"}]
+          }
+          EOF
+
+          echo "chunk_sha=${CHUNK_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "emb_sha=${EMB_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "key<<EOF" >> "${GITHUB_OUTPUT}"
+          cat /tmp/test-keys.json >> "${GITHUB_OUTPUT}"
+          echo "" >> "${GITHUB_OUTPUT}"
+          echo "EOF" >> "${GITHUB_OUTPUT}"
+
+      - name: 1. Clean Stage 1 (documents -> chunks)
+        uses: ./
+        with:
+          manifest: demo-pipe/manifest-stage1.json
+          fail-on: unpapered
+          standing-name: alice
+          pedigree-version: v1.0.0
+          signing-key: ${{ steps.setup.outputs.key }}
+
+      - name: Save Stage 1 record & prepare Stage 2 manifest (chunks -> embeddings)
+        shell: bash
+        run: |
+          cp pedigree-record.dsse.json demo-pipe/rec-stage1.dsse.json
+          cat > demo-pipe/manifest-stage2.json <<EOF
+          {
+            "transformation": {"tool": "embed-runner", "version": "2.0.0", "model_name": "text-embedding-3-large", "model_version": "2026-01"},
+            "inputs": [{"locator": "chunks.json", "sha256": "${{ steps.setup.outputs.chunk_sha }}", "record_ref": "rec-stage1.dsse.json", "terms": ["internal-rag-only"]}],
+            "outputs": [{"locator": "embeddings.json", "sha256": "${{ steps.setup.outputs.emb_sha }}", "artifact_class": "embedding"}]
+          }
+          EOF
+
+      - name: 2. Clean Stage 2 (chunks -> embeddings)
+        uses: ./
+        with:
+          manifest: demo-pipe/manifest-stage2.json
+          fail-on: unpapered
+          standing-name: alice
+          pedigree-version: v1.0.0
+          signing-key: ${{ steps.setup.outputs.key }}
+
+      - name: 3. Verify Stage 2 record cleanly
+        uses: ./
+        with:
+          mode: verify
+          record: pedigree-record.dsse.json
+          pub-key: /tmp/test-pub.json
+          pedigree-version: v1.0.0
+
+      - name: 4. Planted Fault — Unpapered input must fail under fail-on=unpapered
+        id: fault_unpapered
+        continue-on-error: true
+        uses: ./
+        with:
+          manifest: demo-pipe/manifest-unpapered.json
+          fail-on: unpapered
+          pedigree-version: v1.0.0
+
+      - name: 5. Planted Fault — Revoked ancestor must fail verify AND fail-on=revoked
+        id: fault_revoked_verify
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: verify
+          record: pedigree-record.dsse.json
+          pub-key: /tmp/test-pub.json
+          revocations: demo-pipe/revocations.json
+          pedigree-version: v1.0.0
+
+      - name: 6. Planted Fault — Next run with revoked ancestor must fail under fail-on=revoked
+        id: fault_revoked_attest
+        continue-on-error: true
+        uses: ./
+        with:
+          manifest: demo-pipe/manifest-stage2.json
+          revocations: demo-pipe/revocations.json
+          fail-on: revoked
+          pedigree-version: v1.0.0
+
+      - name: Assert all planted faults breached as expected
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.fault_unpapered.outcome }}" = "failure"
+          test "${{ steps.fault_revoked_verify.outcome }}" = "failure"
+          test "${{ steps.fault_revoked_attest.outcome }}" = "failure"
+          echo "All G1 Pedigree Action acceptance tests PASSED."

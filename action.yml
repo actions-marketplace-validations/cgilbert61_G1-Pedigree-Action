@@ -1,0 +1,178 @@
+name: 'G1 Pedigree'
+description: 'Dual-signed Ed25519 + ML-DSA-65 pipeline derivation attestation, revocation checks, and lineage gates for CI.'
+author: 'G1163RT Security Labs'
+branding:
+  icon: 'git-branch'
+  color: 'purple' # Brand accent: #5b21b6
+
+inputs:
+  manifest:
+    description: 'Path to pedigree-manifest.json declaring transformation, inputs, and outputs'
+    required: false
+    default: 'pedigree-manifest.json'
+  mode:
+    description: 'Action mode: attest (default) or verify'
+    required: false
+    default: 'attest'
+  record:
+    description: 'Path to dual-signed derivation record DSSE file (required when mode=verify)'
+    required: false
+    default: ''
+  pub-key:
+    description: 'Path to public key verification bundle JSON (required when mode=verify)'
+    required: false
+    default: ''
+  revocations:
+    description: 'Optional path to revocations JSON file checked against direct inputs and transitive ancestors'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Named gate condition: none (default), unpapered, or revoked (exit 3 on breach; no scores)'
+    required: false
+    default: 'none'
+  standing-name:
+    description: 'Standing human/actor name bound to the derivation record (defaults to github.actor)'
+    required: false
+    default: ''
+  pedigree-version:
+    description: 'Pinned G1 Pedigree release tag to download and verify against SHA256SUMS.txt'
+    required: false
+    default: 'v1.0.0'
+  signing-key:
+    description: 'Optional G1 Pedigree Ed25519 + ML-DSA-65 signing key JSON. When omitted, emits unsigned summary only.'
+    required: false
+    default: ''
+
+outputs:
+  record-file:
+    description: 'Path to the dual-signed DSSE derivation record (empty when signing-key is omitted or mode=verify)'
+    value: ${{ steps.run.outputs.record-file }}
+  summary-file:
+    description: 'Path to the plain-language Markdown derivation summary'
+    value: ${{ steps.run.outputs.summary-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download & Verify Pinned G1 Pedigree Binary
+      id: install
+      shell: bash
+      env:
+        PEDIGREE_VERSION: ${{ inputs.pedigree-version }}
+      run: |
+        set -euo pipefail
+        ARCH="$(uname -m)"
+        case "${ARCH}" in
+          x86_64|amd64) GOARCH="amd64" ;;
+          aarch64|arm64) GOARCH="arm64" ;;
+          *) echo "Unsupported Linux architecture: ${ARCH}" >&2; exit 1 ;;
+        esac
+        BIN_NAME="pedigree_${PEDIGREE_VERSION}_linux_${GOARCH}"
+        BASE_URL="https://github.com/cgilbert61/G1-Pedigree/releases/download/${PEDIGREE_VERSION}"
+        WORK_DIR="${RUNNER_TEMP}/g1-pedigree-action"
+        mkdir -p "${WORK_DIR}"
+        curl -fsSL "${BASE_URL}/${BIN_NAME}" -o "${WORK_DIR}/${BIN_NAME}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${WORK_DIR}/SHA256SUMS.txt"
+        (cd "${WORK_DIR}" && grep " ${BIN_NAME}\$" SHA256SUMS.txt | sha256sum -c -)
+        chmod +x "${WORK_DIR}/${BIN_NAME}"
+        echo "bin=${WORK_DIR}/${BIN_NAME}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run G1 Pedigree (${{ inputs.mode }})
+      id: run
+      shell: bash
+      env:
+        PEDIGREE_BIN: ${{ steps.install.outputs.bin }}
+        MODE: ${{ inputs.mode }}
+        MANIFEST: ${{ inputs.manifest }}
+        RECORD_PATH: ${{ inputs.record }}
+        PUB_KEY: ${{ inputs.pub-key }}
+        REVOCATIONS: ${{ inputs.revocations }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        STANDING_NAME: ${{ inputs.standing-name }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
+      run: |
+        set -euo pipefail
+        HUMAN="${STANDING_NAME:-${GITHUB_ACTOR}}"
+        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        SUMMARY_FILE="pedigree-summary.md"
+        RECORD_OUT="pedigree-record.dsse.json"
+
+        REV_ARGS=()
+        if [ -n "${REVOCATIONS}" ]; then
+          REV_ARGS=(--revocations "${REVOCATIONS}")
+        fi
+
+        if [ "${MODE}" = "verify" ]; then
+          "${PEDIGREE_BIN}" verify --record "${RECORD_PATH}" --pub "${PUB_KEY}" "${REV_ARGS[@]}" | tee "${SUMMARY_FILE}"
+          cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "signed=false" >> "${GITHUB_OUTPUT}"
+          echo "record-file=" >> "${GITHUB_OUTPUT}"
+          echo "summary-file=${SUMMARY_FILE}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        if [ -n "${SIGNING_KEY}" ]; then
+          KEY_FILE="${RUNNER_TEMP}/g1-pedigree-action/signing-key.json"
+          printf '%s' "${SIGNING_KEY}" > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+
+          set +e
+          "${PEDIGREE_BIN}" attest \
+            --manifest "${MANIFEST}" \
+            --key "${KEY_FILE}" \
+            --out "${RECORD_OUT}" \
+            --summary-out "${SUMMARY_FILE}" \
+            --fail-on "${FAIL_ON}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --commit "${GITHUB_SHA}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-url "${RUN_URL}" \
+            --human "${HUMAN}" \
+            "${REV_ARGS[@]}"
+          RC=$?
+          set -e
+
+          if [ -s "${SUMMARY_FILE}" ]; then
+            cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          if [ ${RC} -ne 0 ]; then
+            exit ${RC}
+          fi
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+          echo "record-file=${RECORD_OUT}" >> "${GITHUB_OUTPUT}"
+          echo "summary-file=${SUMMARY_FILE}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "::notice title=G1 Pedigree Unsigned Summary Mode::No signing-key input was provided; emitting plain-language derivation summary only. No dual-signed derivation record was produced."
+          set +e
+          "${PEDIGREE_BIN}" attest \
+            --manifest "${MANIFEST}" \
+            --unsigned-summary-only \
+            --summary-out "${SUMMARY_FILE}" \
+            --fail-on "${FAIL_ON}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --commit "${GITHUB_SHA}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-url "${RUN_URL}" \
+            --human "${HUMAN}" \
+            "${REV_ARGS[@]}"
+          RC=$?
+          set -e
+
+          if [ -s "${SUMMARY_FILE}" ]; then
+            cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          if [ ${RC} -ne 0 ]; then
+            exit ${RC}
+          fi
+          echo "signed=false" >> "${GITHUB_OUTPUT}"
+          echo "record-file=" >> "${GITHUB_OUTPUT}"
+          echo "summary-file=${SUMMARY_FILE}" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Upload Dual-Signed Derivation Record Artifact
+      if: always() && steps.run.outputs.signed == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: g1-pedigree-derivation-record
+        path: ${{ steps.run.outputs.record-file }}
