@@ -42,6 +42,10 @@ inputs:
     description: 'Optional G1 Pedigree Ed25519 + ML-DSA-65 signing key JSON. When omitted, emits unsigned summary only.'
     required: false
     default: ''
+  artifact-name:
+    description: 'Optional GitHub Actions artifact name for the signed record (defaults to a unique hash-suffixed name per stage)'
+    required: false
+    default: ''
 
 outputs:
   record-file:
@@ -90,6 +94,7 @@ runs:
         FAIL_ON: ${{ inputs.fail-on }}
         STANDING_NAME: ${{ inputs.standing-name }}
         SIGNING_KEY: ${{ inputs.signing-key }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
         set -euo pipefail
         HUMAN="${STANDING_NAME:-${GITHUB_ACTOR}}"
@@ -139,9 +144,12 @@ runs:
           if [ ${RC} -ne 0 ]; then
             exit ${RC}
           fi
+          REC_HASH="$(sha256sum "${RECORD_OUT}" | awk '{print substr($1,1,12)}')"
+          ART_NAME="${ARTIFACT_NAME:-g1-pedigree-derivation-record-${REC_HASH}}"
           echo "signed=true" >> "${GITHUB_OUTPUT}"
           echo "record-file=${RECORD_OUT}" >> "${GITHUB_OUTPUT}"
           echo "summary-file=${SUMMARY_FILE}" >> "${GITHUB_OUTPUT}"
+          echo "artifact-name=${ART_NAME}" >> "${GITHUB_OUTPUT}"
         else
           echo "::notice title=G1 Pedigree Unsigned Summary Mode::No signing-key input was provided; emitting plain-language derivation summary only. No dual-signed derivation record was produced."
           set +e
@@ -174,5 +182,6 @@ runs:
       if: always() && steps.run.outputs.signed == 'true'
       uses: actions/upload-artifact@v4
       with:
-        name: g1-pedigree-derivation-record
+        name: ${{ steps.run.outputs.artifact-name }}
         path: ${{ steps.run.outputs.record-file }}
+        overwrite: true
